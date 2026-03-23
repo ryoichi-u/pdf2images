@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="1.0.0"
+
+usage() {
+  cat <<EOF
+pdf2images v${VERSION} — PDF をページごとに分割して画像ファイルとして出力
+
+Usage: pdf2images [OPTIONS] <input.pdf> [output_dir]
+
+Arguments:
+  input.pdf    入力 PDF ファイル
+  output_dir   出力ディレクトリ（省略時: <input名>_pages/）
+
+Options:
+  -f, --format FORMAT   出力形式: png (default), jpg, webp
+  -d, --dpi DPI         解像度 (default: 300)
+  -q, --quality Q       JPEG/WebP 品質 1-100 (default: 90)
+  -p, --pages RANGE     ページ指定 (例: "1-5", "1,3,5", "2-")
+  -h, --help            ヘルプ表示
+  -v, --version         バージョン表示
+
+Examples:
+  pdf2images report.pdf
+  pdf2images -f jpg -d 150 report.pdf ./output
+  pdf2images -p 1-3 report.pdf
+  pdf2images -f webp -q 80 report.pdf
+EOF
+}
+
+# Defaults
+FORMAT="png"
+DPI=300
+QUALITY=90
+PAGES=""
+
+# Parse options
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -f|--format)  FORMAT="$2"; shift 2 ;;
+    -d|--dpi)     DPI="$2"; shift 2 ;;
+    -q|--quality) QUALITY="$2"; shift 2 ;;
+    -p|--pages)   PAGES="$2"; shift 2 ;;
+    -h|--help)    usage; exit 0 ;;
+    -v|--version) echo "pdf2images v${VERSION}"; exit 0 ;;
+    -*)           echo "Error: 不明なオプション: $1" >&2; usage >&2; exit 1 ;;
+    *)            break ;;
+  esac
+done
+
+if [[ $# -lt 1 ]]; then
+  echo "Error: PDF ファイルを指定してください" >&2
+  usage >&2
+  exit 1
+fi
+
+INPUT="$1"
+if [[ ! -f "$INPUT" ]]; then
+  echo "Error: ファイルが見つかりません: $INPUT" >&2
+  exit 1
+fi
+
+# Check magick is available
+if ! command -v magick &>/dev/null; then
+  echo "Error: ImageMagick が必要です。brew install imagemagick でインストールしてください" >&2
+  exit 1
+fi
+
+# Output directory
+BASENAME="$(basename "${INPUT%.*}")"
+OUTDIR="${2:-${BASENAME}_pages}"
+mkdir -p "$OUTDIR"
+
+# Get total page count
+TOTAL_PAGES=$(magick identify -format "%n\n" "$INPUT" 2>/dev/null | head -1)
+if [[ -z "$TOTAL_PAGES" || "$TOTAL_PAGES" -eq 0 ]]; then
+  echo "Error: PDF のページ数を取得できません" >&2
+  exit 1
+fi
+
+# Parse page range
+parse_pages() {
+  local range="$1"
+  local total="$2"
+  local pages=()
+
+  IFS=',' read -ra parts <<< "$range"
+  for part in "${parts[@]}"; do
+    part="$(echo "$part" | xargs)"  # trim whitespace
+    if [[ "$part" =~ ^([0-9]+)-$ ]]; then
+      # "N-" means N to end
+      for ((i=${BASH_REMATCH[1]}; i<=total; i++)); do pages+=("$i"); done
+    elif [[ "$part" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      for ((i=${BASH_REMATCH[1]}; i<=${BASH_REMATCH[2]}; i++)); do pages+=("$i"); done
+    elif [[ "$part" =~ ^[0-9]+$ ]]; then
+      pages+=("$part")
+    else
+      echo "Error: 不正なページ指定: $part" >&2
+      exit 1
+    fi
+  done
+  echo "${pages[@]}"
+}
+
+if [[ -n "$PAGES" ]]; then
+  PAGE_LIST=($(parse_pages "$PAGES" "$TOTAL_PAGES"))
+else
+  PAGE_LIST=($(seq 1 "$TOTAL_PAGES"))
+fi
+
+# Build magick quality options
+QUALITY_OPTS=()
+case "$FORMAT" in
+  jpg|jpeg) QUALITY_OPTS=(-quality "$QUALITY") ;;
+  webp)     QUALITY_OPTS=(-quality "$QUALITY") ;;
+  png)      ;;  # PNG is lossless
+  *)        echo "Error: 未対応の形式: $FORMAT (png, jpg, webp のみ)" >&2; exit 1 ;;
+esac
+
+EXT="$FORMAT"
+[[ "$EXT" == "jpeg" ]] && EXT="jpg"
+
+echo "📄 ${INPUT} (${TOTAL_PAGES}ページ) → ${OUTDIR}/ [${FORMAT}, ${DPI}dpi]"
+
+CONVERTED=0
+FAILED=0
+
+for PAGE_NUM in "${PAGE_LIST[@]}"; do
+  if [[ "$PAGE_NUM" -lt 1 || "$PAGE_NUM" -gt "$TOTAL_PAGES" ]]; then
+    echo "  ⚠ ページ ${PAGE_NUM} はスキップ（範囲外）"
+    continue
+  fi
+
+  IDX=$((PAGE_NUM - 1))  # ImageMagick uses 0-based index
+  OUTFILE="${OUTDIR}/${BASENAME}_p$(printf '%03d' "$PAGE_NUM").${EXT}"
+
+  if magick "${INPUT}[${IDX}]" -density "$DPI" "${QUALITY_OPTS[@]}" "$OUTFILE" 2>/dev/null; then
+    CONVERTED=$((CONVERTED + 1))
+    echo "  ✓ ページ ${PAGE_NUM} → $(basename "$OUTFILE")"
+  else
+    FAILED=$((FAILED + 1))
+    echo "  ✗ ページ ${PAGE_NUM} の変換に失敗" >&2
+  fi
+done
+
+echo ""
+echo "完了: ${CONVERTED}ページ変換 → ${OUTDIR}/"
+[[ "$FAILED" -gt 0 ]] && echo "⚠ ${FAILED}ページ失敗"
+exit $([[ "$FAILED" -eq 0 ]] && echo 0 || echo 1)
